@@ -124,6 +124,7 @@ begin() {
     printf '%s | %s | %s\n' "$target" "$sha" "$stage" >&3
 }
 
+workbook_manifest=
 if [[ "$mode" == receive ]]; then
     begin 'receive source'
     cat > "$work/source.tar"
@@ -136,6 +137,21 @@ if [[ "$mode" == receive ]]; then
             --no-same-owner --no-same-permissions
     )
 
+    if [[ "$target" == staging || "$target" == production ]]; then
+        begin 'verify tracker manifest'
+        workbook_manifest="$work/source/workbook-import/tracker-november-2026.json"
+        workbook_checksum="${workbook_manifest%.json}.sha256"
+        [[ -f "$workbook_manifest" && -r "$workbook_manifest" &&
+           -f "$workbook_checksum" && -r "$workbook_checksum" ]] ||
+            die 'The release must contain the tracker manifest and its checksum.'
+        workbook_sha256=$(< "$workbook_checksum")
+        [[ "$workbook_sha256" =~ ^[0-9a-f]{64}$ ]] ||
+            die 'The tracker checksum must be a lowercase SHA-256 digest.'
+        actual_workbook_sha256=$(sha256sum -- "$workbook_manifest")
+        [[ "${actual_workbook_sha256%% *}" == "$workbook_sha256" ]] ||
+            die 'The tracker manifest does not match the release checksum.'
+    fi
+
     begin 'build image'
     if ! docker image inspect "$APP_IMAGE" >/dev/null 2>&1; then
         docker build --pull --tag "$APP_IMAGE" "$work/source"
@@ -146,22 +162,47 @@ else
     [[ -f "$STATIC_DIR/admin/css/base.css" ]] || die "Retained static files are missing."
 fi
 
-begin 'start and back up PostgreSQL'
-compose up -d --wait --wait-timeout 90 postgres </dev/null
-compose exec -T postgres sh -ec 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' \
-    </dev/null > "$work/backup.dump"
-compose exec -T postgres pg_restore --list < "$work/backup.dump" >/dev/null
-backup_path="$root/backups/$(date -u +%Y%m%dT%H%M%S%N)-before-$sha.dump"
-mv -- "$work/backup.dump" "$backup_path"
-backup_created=true
+begin 'read configured database host'
+database_host=$(compose run --rm --no-deps -T migrate sh -ec '
+    printf "%s\n" "${DB_HOST:?Set DB_HOST in the application environment}"
+' </dev/null)
+
+if [[ "$database_host" == postgres ]]; then
+    begin 'start and back up PostgreSQL'
+    compose up -d --wait --wait-timeout 90 postgres </dev/null
+    compose exec -T postgres sh -ec 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' \
+        </dev/null > "$work/backup.dump"
+    compose exec -T postgres pg_restore --list < "$work/backup.dump" >/dev/null
+    backup_path="$root/backups/$(date -u +%Y%m%dT%H%M%S%N)-before-$sha.dump"
+    mv -- "$work/backup.dump" "$backup_path"
+    backup_created=true
+else
+    [[ -z "$backup_name" ]] || die 'Use your database provider to restore an external PostgreSQL backup.'
+    begin 'check external PostgreSQL connection'
+    compose run --rm --no-deps -T -e PGCONNECT_TIMEOUT=10 migrate \
+        python manage.py showmigrations --plan </dev/null >/dev/null
+fi
 
 begin 'stop application services'
 cutover_started=true
 compose stop scheduler web </dev/null
 
 if [[ "$mode" == receive ]]; then
-    begin 'migrate and collect static files'
-    compose run --rm --no-deps -T migrate </dev/null
+    begin 'migrate database'
+    compose run --rm --no-deps -T migrate python manage.py migrate --noinput </dev/null
+
+    if [[ -n "$workbook_manifest" ]]; then
+        begin 'import tracker manifest'
+        container_manifest=/run/les-amis-tracker.json
+        compose run --rm --no-deps -T \
+            --volume "$workbook_manifest:$container_manifest:ro" migrate \
+            python manage.py import_workbook "$container_manifest" \
+            --apply --expect-sha256 "$workbook_sha256" --operator "deploy:$target:$sha" \
+            --report /tmp/les-amis-tracker-audit.json </dev/null
+    fi
+
+    begin 'collect static files'
+    compose run --rm --no-deps -T migrate sh -ec 'umask 022; python manage.py collectstatic --noinput' </dev/null
 elif [[ -n "$backup_name" ]]; then
     begin 'restore selected database backup'
     compose exec -T postgres sh -ec '

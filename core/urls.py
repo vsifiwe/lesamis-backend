@@ -14,6 +14,7 @@ from .views import (
     LoanListCreateView,
     LoanProductArchiveView,
     LoanProductListCreateView,
+    LoanRepaymentCreateView,
     MemberContributionsView,
     MemberDeactivateView,
     MemberDetailView,
@@ -66,6 +67,7 @@ urlpatterns = [
 
     # Loans
     path('loans/', LoanListCreateView.as_view(), name='loan_list_create'),
+    path('loans/<uuid:pk>/repayments/', LoanRepaymentCreateView.as_view(), name='loan_repayment_create'),
 
     # Dashboard
     path('dashboard/summary/', DashboardSummaryView.as_view(), name='dashboard_summary'),

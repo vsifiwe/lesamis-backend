@@ -22,6 +22,8 @@ class LedgerEntry(models.Model):
         JOINING_FEE              = 'joining_fee',              'Joining Fee'
         CONTRIBUTION_PENALTY     = 'contribution_penalty',     'Collected Contribution Penalty'
         LOAN_EXIT_PENALTY        = 'loan_exit_penalty',        'Collected Loan/Exit Penalty'
+        MEMBER_EXIT              = 'member_exit',              'Member Exit Payout'
+        SHARE_CONVERSION         = 'share_conversion',         'Shares Converted to Settle a Loan'
         OPENING_BALANCE          = 'opening_balance',          'Opening Balance'
 
     class Direction(models.TextChoices):

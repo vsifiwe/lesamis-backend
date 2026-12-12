@@ -5,6 +5,8 @@ from django.db.models import Count, DecimalField, F, Q, Sum
 from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.cache import never_cache
 from drf_yasg.utils import swagger_auto_schema
 from rest_framework.pagination import CursorPagination
 from rest_framework import status
@@ -22,6 +24,7 @@ from .serializers import (
     CreateContributionReceiptSerializer,
     CreateInvestmentSerializer,
     CreateInvestmentProfitEntrySerializer,
+    CreateLoanRepaymentSerializer,
     CreateLoanSerializer,
     CreateMemberSerializer,
     CreateOtherChargeSerializer,
@@ -32,6 +35,7 @@ from .serializers import (
     MemberContributionObligationSerializer,
     MemberContributionPendingSerializer,
     MemberContributionReceivedSerializer,
+    MemberDetailSerializer,
     MemberSharePurchaseSerializer,
     MemberLoanSerializer,
     MemberPenaltySerializer,
@@ -39,8 +43,10 @@ from .serializers import (
     MemberShareAccountSerializer,
     OtherChargeSerializer,
     PenaltySerializer,
+    ReceiptFilterSerializer,
     SocialActivityRecordSerializer,
     CreateSocialActivityRecordSerializer,
+    UpdateMemberNationalIDSerializer,
 )
 
 
@@ -76,12 +82,27 @@ class MemberListCreateView(APIView):
         return Response(MemberSerializer(member).data, status=status.HTTP_201_CREATED)
 
 
+@method_decorator(never_cache, name='dispatch')
 class MemberDetailView(APIView):
     permission_classes = [IsAdminUser]
 
+    @swagger_auto_schema(responses={200: MemberDetailSerializer})
     def get(self, request, pk):
-        member = get_object_or_404(Member, pk=pk)
-        return Response(MemberSerializer(member).data)
+        member = get_object_or_404(Member.objects.select_related('share_account', 'national_id'), pk=pk)
+        return Response(MemberDetailSerializer(member).data)
+
+    @swagger_auto_schema(
+        request_body=UpdateMemberNationalIDSerializer,
+        responses={200: MemberDetailSerializer},
+        operation_summary='Update a member’s national ID',
+        operation_description='Set the member’s national ID, or send null to clear it.',
+    )
+    @transaction.atomic
+    def patch(self, request, pk):
+        member = get_object_or_404(Member.objects.select_for_update(), pk=pk)
+        serializer = UpdateMemberNationalIDSerializer(member, data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response(MemberDetailSerializer(serializer.save()).data)
 
 
 class MemberDeactivateView(APIView):
@@ -170,13 +191,35 @@ class ObligationListView(APIView):
 class ContributionReceiptListCreateView(APIView):
     permission_classes = [IsAdminUser]
 
+    @swagger_auto_schema(
+        query_serializer=ReceiptFilterSerializer,
+        operation_summary='List contribution receipts',
+    )
     def get(self, request):
+        filters = ReceiptFilterSerializer(data=request.query_params)
+        filters.is_valid(raise_exception=True)
+        filters = filters.validated_data
+
         receipts = (
             ContributionReceipt.objects
             .select_related('confirmed_by', 'created_by')
             .prefetch_related('items__obligation__member')
             .order_by('-received_date', '-created_at', '-id')
         )
+        if 'member' in filters:
+            # A subquery, so a receipt covering several of their months is listed once.
+            receipts = receipts.filter(
+                pk__in=ContributionReceiptItem.objects
+                .filter(obligation__member=filters['member'])
+                .values('receipt')
+            )
+        if 'payment_method' in filters:
+            receipts = receipts.filter(payment_method=filters['payment_method'])
+        if 'received_from' in filters:
+            receipts = receipts.filter(received_date__gte=filters['received_from'])
+        if 'received_to' in filters:
+            receipts = receipts.filter(received_date__lte=filters['received_to'])
+
         paginator = ReceiptCursorPagination()
         page = paginator.paginate_queryset(receipts, request, view=self)
         serializer = ContributionReceiptSerializer(page, many=True)
@@ -365,9 +408,9 @@ class LoanListCreateView(APIView):
     def get(self, request):
         loans = (
             Loan.objects
+            .with_balances()
             .select_related('member', 'loan_product', 'created_by')
-            .prefetch_related('repayment_schedule')
-            .all()
+            .prefetch_related('repayment_schedule', 'repayments__recorded_by')
         )
         return Response(LoanSerializer(loans, many=True).data)
 
@@ -398,10 +441,57 @@ class LoanListCreateView(APIView):
             raise DRFValidationError(detail=exc.message)
         return Response(
             LoanSerializer(
-                Loan.objects.select_related('member', 'loan_product', 'created_by').get(pk=loan.pk)
+                Loan.objects.with_balances().select_related('member', 'loan_product', 'created_by').get(pk=loan.pk)
             ).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class LoanRepaymentCreateView(APIView):
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        request_body=CreateLoanRepaymentSerializer,
+        responses={201: LoanSerializer},
+        operation_summary='Record a loan repayment',
+        operation_description=(
+            'Records money received against an active loan and credits it to CAPITAL. '
+            'Installments are marked paid oldest first, and the loan closes once nothing is outstanding. '
+            'Amounts above the outstanding balance are rejected. Returns the updated loan.'
+        ),
+    )
+    @transaction.atomic
+    def post(self, request, pk):
+        from .ledger_service import record_loan_repayment, settle_repayment_schedule
+
+        # Lock first, so concurrent repayments are checked against an up-to-date balance.
+        get_object_or_404(Loan.objects.select_for_update(), pk=pk)
+        loan = Loan.objects.with_balances().get(pk=pk)
+        if loan.status != Loan.Status.ACTIVE:
+            return Response(
+                {'detail': f'Repayments can only be recorded on active loans. This loan is {loan.status}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = CreateLoanRepaymentSerializer(data=request.data, context={'loan': loan})
+        serializer.is_valid(raise_exception=True)
+        repayment = serializer.save(loan=loan, recorded_by=request.user)
+        record_loan_repayment(repayment, request.user)
+
+        outstanding = loan.outstanding_amount - repayment.amount_paid
+        settle_repayment_schedule(loan, loan.total_repayment_amount - outstanding)
+        if outstanding == 0:
+            loan.status = Loan.Status.CLOSED
+            loan.save(update_fields=['status', 'updated_at'])
+
+        updated = (
+            Loan.objects
+            .with_balances()
+            .select_related('member', 'loan_product', 'created_by')
+            .prefetch_related('repayment_schedule', 'repayments__recorded_by')
+            .get(pk=pk)
+        )
+        return Response(LoanSerializer(updated).data, status=status.HTTP_201_CREATED)
 
 
 class PenaltyListView(APIView):
@@ -491,12 +581,15 @@ class DashboardSummaryView(APIView):
                 Decimal('0.00'),
                 output_field=DecimalField(max_digits=14, decimal_places=2),
             ),
-            total_loan_interest_paid=Coalesce(
-                Sum('repayments__amount_paid'),
+        )
+        # Summed separately: joining repayments would count a loan once per repayment.
+        total_repaid = LoanRepayment.objects.aggregate(
+            total=Coalesce(
+                Sum('amount_paid'),
                 Decimal('0.00'),
                 output_field=DecimalField(max_digits=14, decimal_places=2),
             ),
-        )
+        )['total']
 
         ledger_totals = LedgerEntry.objects.aggregate(
             total_credit=Coalesce(
@@ -585,7 +678,7 @@ class DashboardSummaryView(APIView):
             unpaid_penalties_total +
             investment_projection_total
         )
-        bank_reconciliation = BankReconciliationSnapshot.objects.order_by('-as_of_date').first()
+        bank_reconciliation = BankReconciliationSnapshot.objects.first()
         expected_total = (
             bank_reconciliation.expected_total_assets
             if bank_reconciliation is not None
@@ -593,8 +686,9 @@ class DashboardSummaryView(APIView):
         )
         loan_receivables = (
             Loan.objects.filter(status=Loan.Status.ACTIVE)
+            .with_balances()
             .aggregate(total=Coalesce(
-                Sum('source_outstanding_amount'),
+                Sum('outstanding_amount'),
                 Decimal('0.00'),
                 output_field=DecimalField(max_digits=14, decimal_places=2),
             ))['total']
@@ -610,7 +704,7 @@ class DashboardSummaryView(APIView):
         data = {
             'total_loans_disbursed': loan_totals['total_loans_disbursed'],
             'expected_interest': loan_totals['expected_interest'],
-            'total_loan_interest_paid': loan_totals['total_loan_interest_paid'],
+            'total_loan_interest_paid': total_repaid,
             'fund_summary': {
                 'total_credit': ledger_totals['total_credit'],
                 'total_debit': ledger_totals['total_debit'],
@@ -798,15 +892,9 @@ class MemberLoansView(APIView):
         loans = (
             Loan.objects
             .filter(member=member)
+            .with_balances()
             .select_related('loan_product')
             .prefetch_related('repayment_schedule')
-            .annotate(
-                total_paid=Coalesce(
-                    Sum('repayments__amount_paid'),
-                    Decimal('0.00'),
-                    output_field=DecimalField(max_digits=14, decimal_places=2),
-                )
-            )
             .order_by('-issued_date', '-created_at')
         )
 

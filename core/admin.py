@@ -2,17 +2,28 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.utils.translation import gettext_lazy as _
 
-from .models import BankReconciliationSnapshot, ContributionCycle, ContributionReceipt, ContributionReceiptItem, FundAccount, HistoricalContributionEntry, ImportBatch, IncomeEntry, Investment, InvestmentProfitEntry, LedgerEntry, Loan, LoanProduct, LoanRepayment, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberShareAccount, OtherCharge, Penalty, SocialActivityRecord, SourceReference, SystemConfig, User
+from .models import BankReconciliationSnapshot, ContributionCycle, ContributionReceipt, ContributionReceiptItem, FundAccount, HistoricalContributionEntry, ImportBatch, IncomeEntry, Investment, InvestmentProfitEntry, LedgerEntry, Loan, LoanProduct, LoanRepayment, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberNationalID, MemberShareAccount, OtherCharge, Penalty, ShareWithdrawal, SocialActivityRecord, SourceReference, SystemConfig, User
+
+
+class ReadOnlyImportAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(ImportBatch)
-class ImportBatchAdmin(admin.ModelAdmin):
+class ImportBatchAdmin(ReadOnlyImportAdmin):
     list_display = ('source_name', 'fixture_version', 'declared_summary_date', 'latest_transaction_date', 'imported_at')
-    readonly_fields = ('source_sha256', 'imported_at')
+    readonly_fields = ('source_sha256', 'manifest_sha256', 'operator', 'audit_summary', 'imported_at')
 
 
 @admin.register(SourceReference)
-class SourceReferenceAdmin(admin.ModelAdmin):
+class SourceReferenceAdmin(ReadOnlyImportAdmin):
     list_display = ('entity_type', 'sheet_name', 'cell_reference', 'import_batch')
     list_filter = ('entity_type', 'sheet_name')
     search_fields = ('entity_id', 'source_value', 'notes')
@@ -23,6 +34,20 @@ class HistoricalContributionEntryAdmin(admin.ModelAdmin):
     list_display = ('member', 'year', 'month', 'fund_type', 'amount')
     list_filter = ('year', 'month', 'fund_type')
     search_fields = ('member__member_number', 'member__first_name')
+
+
+@admin.register(ShareWithdrawal)
+class ShareWithdrawalAdmin(admin.ModelAdmin):
+    list_display = ('member', 'withdrawal_type', 'share_amount', 'interest_amount', 'withdrawal_date')
+    list_filter = ('withdrawal_type',)
+    # The ledger entry mirrors the amount, so corrections go through the import.
+    readonly_fields = ('member', 'withdrawal_type', 'share_amount', 'interest_amount', 'import_batch', 'recorded_by')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(IncomeEntry)
@@ -62,6 +87,13 @@ class UserAdmin(BaseUserAdmin):
     readonly_fields = ('last_login', 'created_at', 'updated_at')
 
 
+class MemberNationalIDInline(admin.StackedInline):
+    model = MemberNationalID
+    fields = ('nid',)
+    extra = 1
+    max_num = 1
+
+
 @admin.register(Member)
 class MemberAdmin(admin.ModelAdmin):
     list_display  = ('member_number', 'first_name', 'last_name', 'email', 'status', 'join_date')
@@ -69,6 +101,7 @@ class MemberAdmin(admin.ModelAdmin):
     search_fields = ('member_number', 'first_name', 'last_name', 'email')
     ordering      = ('-created_at',)
     readonly_fields = ('member_number', 'created_at', 'updated_at')
+    inlines = (MemberNationalIDInline,)
 
 
 @admin.register(SystemConfig)

@@ -1,6 +1,52 @@
 import uuid
+from decimal import Decimal
 
 from django.db import models
+from django.db.models import Case, DecimalField, F, OuterRef, Subquery, Sum, Value, When
+from django.db.models.functions import Coalesce, Greatest
+
+from .loan_repayment import LoanRepayment
+
+_MONEY = DecimalField(max_digits=14, decimal_places=2)
+_ZERO = Value(Decimal('0.00'), output_field=_MONEY)
+
+
+def _sum_repayments(**filters):
+    # A subquery, not a join, so callers can safely aggregate the loan's own amounts.
+    totals = (
+        LoanRepayment.objects
+        .filter(loan=OuterRef('pk'), **filters)
+        .order_by()
+        .values('loan')
+        .annotate(total=Sum('amount_paid'))
+        .values('total')
+    )
+    return Coalesce(Subquery(totals, output_field=_MONEY), _ZERO)
+
+
+class LoanQuerySet(models.QuerySet):
+    def with_balances(self):
+        """
+        Annotate each loan with `total_paid` and `outstanding_amount`.
+
+        Imported loans start from the workbook's outstanding balance. That figure is already
+        net of the undated repayment aggregates imported with it, so only dated repayments
+        reduce it further.
+        """
+        return self.annotate(total_paid=_sum_repayments()).annotate(
+            outstanding_amount=Greatest(
+                Case(
+                    When(
+                        source_outstanding_amount__isnull=True,
+                        then=F('total_repayment_amount') - F('total_paid'),
+                    ),
+                    default=F('source_outstanding_amount') - _sum_repayments(paid_date__isnull=False),
+                    output_field=_MONEY,
+                ),
+                _ZERO,
+                output_field=_MONEY,
+            ),
+        )
 
 
 class Loan(models.Model):
@@ -32,6 +78,8 @@ class Loan(models.Model):
     created_by                      = models.ForeignKey('User', on_delete=models.PROTECT, null=True, blank=True, related_name='created_loans')
     created_at                      = models.DateTimeField(auto_now_add=True)
     updated_at                      = models.DateTimeField(auto_now=True)
+
+    objects = LoanQuerySet.as_manager()
 
     class Meta:
         ordering = ['-created_at']

@@ -13,11 +13,12 @@ from .loan import Loan
 from .loan_product import LoanProduct
 from .loan_repayment import LoanRepayment
 from .loan_repayment_schedule import LoanRepaymentSchedule
-from .member import Member
+from .member import Member, MemberNationalID
 from .member_contribution_obligation import MemberContributionObligation
 from .member_share_account import MemberShareAccount
 from .other_charge import OtherCharge
 from .penalty import Penalty
+from .share_withdrawal import ShareWithdrawal
 from .social_activity_record import SocialActivityRecord
 from .source_reference import SourceReference
 from .system_config import SystemConfig
@@ -41,9 +42,11 @@ __all__ = [
     'LoanRepaymentSchedule',
     'Member',
     'MemberContributionObligation',
+    'MemberNationalID',
     'MemberShareAccount',
     'OtherCharge',
     'Penalty',
+    'ShareWithdrawal',
     'SocialActivityRecord',
     'SourceReference',
     'SystemConfig',

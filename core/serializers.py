@@ -1,13 +1,15 @@
 from decimal import Decimal
 
 from django.contrib.auth.password_validation import validate_password
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import DecimalField, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.validators import UniqueValidator
 
-from .models import ContributionCycle, ContributionReceipt, ContributionReceiptItem, Investment, InvestmentProfitEntry, Loan, LoanProduct, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberShareAccount, OtherCharge, Penalty, SocialActivityRecord, SystemConfig, User
+from .models import ContributionCycle, ContributionReceipt, ContributionReceiptItem, Investment, InvestmentProfitEntry, Loan, LoanProduct, LoanRepayment, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberNationalID, MemberShareAccount, OtherCharge, Penalty, SocialActivityRecord, SystemConfig, User
+from .models.member import NID_DUPLICATE_MESSAGE, NID_UNIQUE_CONSTRAINT, validate_nid
 
 
 def _get_current_share_price() -> int:
@@ -61,18 +63,60 @@ class MemberSerializer(serializers.ModelSerializer):
             return None
 
 
+class MemberDetailSerializer(MemberSerializer):
+    nid = serializers.CharField(source='national_id.nid', read_only=True, allow_null=True)
+
+    class Meta(MemberSerializer.Meta):
+        fields = [*MemberSerializer.Meta.fields, 'nid']
+
+
+class NationalIDField(serializers.CharField):
+    def __init__(self, **kwargs):
+        super().__init__(
+            trim_whitespace=False,
+            max_length=16,
+            validators=[
+                validate_nid,
+                UniqueValidator(
+                    queryset=MemberNationalID.objects.all(),
+                    message=NID_DUPLICATE_MESSAGE,
+                ),
+            ],
+            **kwargs,
+        )
+
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail('invalid')
+        return super().to_internal_value(data)
+
+
+def _save_member_nid(member, nid):
+    try:
+        MemberNationalID.objects.update_or_create(member_id=member.pk, defaults={'nid': nid})
+    except IntegrityError as error:
+        diagnostics = getattr(error.__cause__, 'diag', None)
+        if getattr(diagnostics, 'constraint_name', None) == NID_UNIQUE_CONSTRAINT:
+            raise serializers.ValidationError({'nid': [NID_DUPLICATE_MESSAGE]}) from error
+        raise
+
+
 class CreateMemberSerializer(serializers.ModelSerializer):
     default_password = serializers.CharField(write_only=True, validators=[validate_password])
+    nid = NationalIDField(required=False, allow_null=True, write_only=True)
 
     class Meta:
         model  = Member
-        fields = ['first_name', 'last_name', 'phone', 'email', 'join_date', 'default_password']
+        fields = ['first_name', 'last_name', 'phone', 'email', 'join_date', 'default_password', 'nid']
         extra_kwargs = {
             'email': {'required': True, 'allow_blank': False},
+            'join_date': {'default': timezone.localdate},
         }
 
+    @transaction.atomic
     def create(self, validated_data):
         password = validated_data.pop('default_password')
+        nid = validated_data.pop('nid', None)
         member = Member.objects.create(**validated_data)
         User.objects.create_user(
             email=member.email,
@@ -82,6 +126,20 @@ class CreateMemberSerializer(serializers.ModelSerializer):
             member=member,
         )
         MemberShareAccount.objects.create(member=member)
+        if nid is not None:
+            _save_member_nid(member, nid)
+        return member
+
+
+class UpdateMemberNationalIDSerializer(serializers.Serializer):
+    nid = NationalIDField(allow_null=True)
+
+    def update(self, member, validated_data):
+        nid = validated_data['nid']
+        if nid is None:
+            MemberNationalID.objects.filter(member=member).delete()
+        else:
+            _save_member_nid(member, nid)
         return member
 
 
@@ -251,6 +309,14 @@ class ContributionReceiptSerializer(serializers.ModelSerializer):
 class _ReceiptItemWriteSerializer(serializers.Serializer):
     obligation_id  = serializers.UUIDField()
     amount_applied = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0.01'))
+
+
+class ReceiptFilterSerializer(serializers.Serializer):
+    """Optional query parameters for narrowing the receipts list."""
+    member         = serializers.UUIDField(required=False)
+    payment_method = serializers.ChoiceField(choices=ContributionReceipt.PaymentMethod.choices, required=False)
+    received_from  = serializers.DateField(required=False)
+    received_to    = serializers.DateField(required=False)
 
 
 class CreateContributionReceiptSerializer(serializers.Serializer):
@@ -551,6 +617,8 @@ class InvestmentProfitEntrySerializer(serializers.ModelSerializer):
 
 
 class CreateInvestmentProfitEntrySerializer(serializers.ModelSerializer):
+    profit_date = serializers.DateField()
+
     class Meta:
         model  = InvestmentProfitEntry
         fields = ['profit_date', 'amount', 'gross_amount', 'withholding_tax_amount', 'is_net_coupon_income', 'description']
@@ -583,12 +651,50 @@ class LoanRepaymentScheduleSerializer(serializers.ModelSerializer):
         fields = ['id', 'installment_number', 'due_date', 'amount_due', 'status']
 
 
+class LoanRepaymentSerializer(serializers.ModelSerializer):
+    recorded_by_email = serializers.EmailField(source='recorded_by.email', read_only=True, default=None)
+
+    class Meta:
+        model = LoanRepayment
+        fields = [
+            'id', 'amount_paid', 'paid_date', 'date_precision', 'payment_method',
+            'notes', 'recorded_by_email', 'created_at',
+        ]
+
+
+class CreateLoanRepaymentSerializer(serializers.ModelSerializer):
+    """Expects `loan` in the context, annotated by `LoanQuerySet.with_balances()`."""
+    amount_paid = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal('0.01'))
+    paid_date   = serializers.DateField()
+
+    class Meta:
+        model = LoanRepayment
+        fields = ['amount_paid', 'paid_date', 'payment_method', 'notes']
+
+    def validate_paid_date(self, value):
+        issued_date = self.context['loan'].issued_date
+        if issued_date and value < issued_date:
+            raise serializers.ValidationError(f'Repayment date cannot be before the loan was issued ({issued_date}).')
+        return value
+
+    def validate_amount_paid(self, value):
+        outstanding = self.context['loan'].outstanding_amount
+        if value > outstanding:
+            raise serializers.ValidationError(
+                f'Amount exceeds the outstanding balance. Outstanding: {outstanding}, received: {value}.'
+            )
+        return value
+
+
 class LoanSerializer(serializers.ModelSerializer):
     member_name        = serializers.SerializerMethodField()
     member_number      = serializers.CharField(source='member.member_number', read_only=True)
     loan_product_name  = serializers.CharField(source='loan_product.name', read_only=True)
     created_by_email   = serializers.EmailField(source='created_by.email', read_only=True)
+    total_paid         = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
+    outstanding_amount = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
     repayment_schedule = LoanRepaymentScheduleSerializer(many=True, read_only=True)
+    repayments         = LoanRepaymentSerializer(many=True, read_only=True)
 
     class Meta:
         model  = Loan
@@ -600,7 +706,8 @@ class LoanSerializer(serializers.ModelSerializer):
             'monthly_installment_amount', 'issued_date', 'first_due_date',
             'is_opening_balance', 'opening_principal_amount', 'opening_interest_amount',
             'opening_paid_amount', 'source_outstanding_amount',
-            'repayment_schedule',
+            'total_paid', 'outstanding_amount',
+            'repayment_schedule', 'repayments',
             'status', 'notes', 'created_by', 'created_by_email',
             'created_at', 'updated_at',
         ]
@@ -758,7 +865,7 @@ def _get_obligation_amount_outstanding(obligation) -> Decimal:
 
 
 def _resolve_advance_payment_obligations(member, months_ahead):
-    from .tasks import _month_sequence, ensure_contribution_obligation, ensure_cycle
+    from .tasks import _month_sequence, ensure_contribution_obligation, ensure_cycle, first_live_contribution_month
 
     config = SystemConfig.objects.first()
     if config is None:
@@ -768,7 +875,8 @@ def _resolve_advance_payment_obligations(member, months_ahead):
     resolved = []
     seen_cycles = set()
 
-    for year, month in _month_sequence(today.year, today.month, months_ahead):
+    start_year, start_month = first_live_contribution_month(today.year, today.month)
+    for year, month in _month_sequence(start_year, start_month, months_ahead):
         cycle, _ = ensure_cycle(year, month, config)
         obligation, _ = ensure_contribution_obligation(member, cycle, config)
         if obligation.obligation_type != MemberContributionObligation.ObligationType.CONTRIBUTION:
@@ -809,13 +917,8 @@ class MemberPenaltySerializer(serializers.ModelSerializer):
 class MemberLoanSerializer(serializers.ModelSerializer):
     loan_product_name  = serializers.CharField(source='loan_product.name', read_only=True)
     total_paid         = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
-    outstanding_amount = serializers.SerializerMethodField()
+    outstanding_amount = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
     repayment_schedule = LoanRepaymentScheduleSerializer(many=True, read_only=True)
-
-    def get_outstanding_amount(self, obj):
-        if obj.source_outstanding_amount is not None:
-            return obj.source_outstanding_amount
-        return max(Decimal('0.00'), obj.total_repayment_amount - obj.total_paid).quantize(Decimal('0.01'))
 
     class Meta:
         model  = Loan
