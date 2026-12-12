@@ -311,6 +311,14 @@ class _ReceiptItemWriteSerializer(serializers.Serializer):
     amount_applied = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0.01'))
 
 
+class ReceiptFilterSerializer(serializers.Serializer):
+    """Optional query parameters for narrowing the receipts list."""
+    member         = serializers.UUIDField(required=False)
+    payment_method = serializers.ChoiceField(choices=ContributionReceipt.PaymentMethod.choices, required=False)
+    received_from  = serializers.DateField(required=False)
+    received_to    = serializers.DateField(required=False)
+
+
 class CreateContributionReceiptSerializer(serializers.Serializer):
     amount_received = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0.01'))
     received_date   = serializers.DateField()

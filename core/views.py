@@ -43,6 +43,7 @@ from .serializers import (
     MemberShareAccountSerializer,
     OtherChargeSerializer,
     PenaltySerializer,
+    ReceiptFilterSerializer,
     SocialActivityRecordSerializer,
     CreateSocialActivityRecordSerializer,
     UpdateMemberNationalIDSerializer,
@@ -190,13 +191,35 @@ class ObligationListView(APIView):
 class ContributionReceiptListCreateView(APIView):
     permission_classes = [IsAdminUser]
 
+    @swagger_auto_schema(
+        query_serializer=ReceiptFilterSerializer,
+        operation_summary='List contribution receipts',
+    )
     def get(self, request):
+        filters = ReceiptFilterSerializer(data=request.query_params)
+        filters.is_valid(raise_exception=True)
+        filters = filters.validated_data
+
         receipts = (
             ContributionReceipt.objects
             .select_related('confirmed_by', 'created_by')
             .prefetch_related('items__obligation__member')
             .order_by('-received_date', '-created_at', '-id')
         )
+        if 'member' in filters:
+            # A subquery, so a receipt covering several of their months is listed once.
+            receipts = receipts.filter(
+                pk__in=ContributionReceiptItem.objects
+                .filter(obligation__member=filters['member'])
+                .values('receipt')
+            )
+        if 'payment_method' in filters:
+            receipts = receipts.filter(payment_method=filters['payment_method'])
+        if 'received_from' in filters:
+            receipts = receipts.filter(received_date__gte=filters['received_from'])
+        if 'received_to' in filters:
+            receipts = receipts.filter(received_date__lte=filters['received_to'])
+
         paginator = ReceiptCursorPagination()
         page = paginator.paginate_queryset(receipts, request, view=self)
         serializer = ContributionReceiptSerializer(page, many=True)
