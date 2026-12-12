@@ -16,12 +16,19 @@ from django.test import SimpleTestCase, TestCase
 
 from .models import (
     BankReconciliationSnapshot,
+    ContributionCycle,
     HistoricalContributionEntry,
     ImportBatch,
     InvestmentProfitEntry,
     LedgerEntry,
+    Loan,
     Member,
+    MemberContributionObligation,
+    OtherCharge,
+    FundAccount,
+    ShareWithdrawal,
     SourceReference,
+    User,
 )
 from .serializers import CreateInvestmentProfitEntrySerializer
 from .tasks import first_live_contribution_month
@@ -60,6 +67,55 @@ def example_manifest():
         },
         'targets': totals,
     }
+
+
+def register_manifest():
+    """The same cooperative a month later, in the version 3 format, with one more member who left."""
+    data = example_manifest()
+    source = data['members'][0]['source']
+    data.update(fixture_version=3, source_sha256='e' * 64)
+    data['members'][0].update(
+        source_name='Family Example', last_name='Family', aliases=['Example'], share_count=2, status='active',
+    )
+    data['members'].append({
+        'member_number': 'MBR-0002', 'source_name': 'Gone', 'first_name': 'Gone', 'last_name': '', 'aliases': [],
+        'join_date': '2026-10-01', 'share_count': 0, 'status': 'exited', 'source': source,
+    })
+    data['contributions'] += [
+        {'member_number': 'MBR-0002', 'year': 2026, 'month': 10, 'fund': 'capital', 'amount': '40.00', 'source': source},
+        {'member_number': 'MBR-0001', 'year': 2026, 'month': 12, 'fund': 'capital', 'amount': '15.00', 'source': source,
+         'kind': 'additional_share', 'paid_date': '2026-12-07'},
+    ]
+    data['loans']['active'] = [{
+        'member_name': 'Family Example', 'principal': '30.00', 'interest': '3.00', 'paid': '3.00',
+        'outstanding': '30.00', 'duration_months': 3, 'rate_percent': '10.00', 'date': '2026-11-02',
+        'maturity_date': '2027-02-02', 'source': source,
+        'repayments': [{'date': '2026-12-08', 'amount': '10.00', 'source': source}],
+    }]
+    data['withdrawals'] = [
+        {'member_number': 'MBR-0002', 'type': 'exit', 'share_amount': '40.00', 'interest_amount': '2.00',
+         'date': None, 'notes': '', 'source': source},
+        {'member_number': 'MBR-0001', 'type': 'conversion', 'share_amount': '5.00', 'interest_amount': '0.00',
+         'date': None, 'notes': '', 'source': source},
+    ]
+    # Cash: 155 contributed + 20 profit + 13 repaid - 50 invested - 30 lent = 108, less 42 and 5 withdrawn.
+    # The workbook leaves out the withdrawals and the dated repayment.
+    data['targets'].update(
+        contribution_capital='155.00', loan_principal='30.00', loan_interest='3.00', loan_repayments='3.00',
+        active_loan_principal='30.00', active_loan_outstanding='30.00', shares='2.00',
+        calculated_cash_balance='98.00', expected_total_assets='178.00', member_exits='42.00', share_conversions='5.00',
+    )
+    data['adjustments'] = [
+        {'total': 'calculated_cash_balance', 'amount': '-47.00', 'reason': 'Withdrawals'},
+        {'total': 'expected_total_assets', 'amount': '-47.00', 'reason': 'Withdrawals'},
+        {'total': 'calculated_cash_balance', 'amount': '10.00', 'reason': 'Repayment'},
+        {'total': 'loan_repayments', 'amount': '10.00', 'reason': 'Repayment'},
+        {'total': 'active_loan_outstanding', 'amount': '-10.00', 'reason': 'Repayment'},
+    ]
+    data['reconciliation'].update(
+        calculated_cash_balance='61.00', expected_total_assets='131.00', variance='-1.00',
+    )
+    return data
 
 
 class WorkbookCommandFiles:
@@ -204,6 +260,92 @@ class WorkbookApplyTests(WorkbookCommandFiles, TestCase):
         self.assertFalse(Member.objects.exists())
         self.assertFalse(ImportBatch.objects.exists())
         self.assertFalse(SourceReference.objects.exists())
+
+
+@skipUnless(connection.vendor == 'postgresql', 'Workbook apply requires PostgreSQL')
+class WorkbookRefreshTests(WorkbookCommandFiles, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.apply()
+        self.first_digest, self.first_payload = self.digest, self.manifest_path.read_bytes()
+        self.member = Member.objects.get()
+        self.manifest = register_manifest()
+        self.write_manifest()
+
+    def apply(self, *flags):
+        return self.run_import('--apply', '--expect-sha256', self.digest, '--operator', 'Test operator', *flags)
+
+    def obligation(self, member, month, **fields):
+        cycle, _ = ContributionCycle.objects.get_or_create(year=2026, month=month, defaults={
+            'due_date': date(2026, month, 20), 'late_penalty_start_date': date(2026, month, 25),
+            'extra_penalty_start_date': date(2026, month, 28), 'status': 'open',
+        })
+        return MemberContributionObligation.objects.create(
+            member=member, contribution_cycle=cycle, share_count_snapshot=1, share_unit_value_snapshot=10000,
+            capital_amount_expected=10000, total_amount_expected=15000, **fields,
+        )
+
+    def test_refresh_replaces_records_and_keeps_members(self):
+        user = User.objects.create_user(email='member@example.com', password='x', member=self.member)
+        covered = self.obligation(self.member, 11)
+        current = self.obligation(self.member, 12)
+
+        report = self.apply('--refresh')
+
+        self.assertEqual(report['status'], 'applied')
+        self.assertEqual(report['database_reconciliation']['discrepancies'], {})
+        self.assertEqual(report['inserted_counts'], report['expected_counts'])
+        self.assertEqual(report['refresh']['previous_totals']['calculated_cash_balance'], '70.00')
+        self.assertEqual(report['refresh']['member_changes']['MBR-0001']['shares'], [1, 2])
+        user.refresh_from_db()
+        self.assertEqual(user.member_id, self.member.pk)
+        self.assertEqual(user.member.get_full_name(), 'Example Family')
+        self.assertEqual(Member.objects.get(member_number='MBR-0002').status, 'exited')
+
+        self.assertEqual(ShareWithdrawal.objects.count(), 2)
+        self.assertEqual(LedgerEntry.objects.get(entry_type='member_exit').amount, Decimal('42.00'))
+        self.assertEqual(LedgerEntry.objects.get(entry_type='loan_repayment', date_precision='exact').amount, Decimal('10.00'))
+        self.assertEqual(Loan.objects.with_balances().get().outstanding_amount, Decimal('20.00'))
+        # An additional share bought in December leaves December's regular contribution still due.
+        self.assertEqual(first_live_contribution_month(2026, 12), (2026, 12))
+        remaining = MemberContributionObligation.objects.values_list('pk', flat=True)
+        self.assertEqual(list(remaining), [current.pk])
+        self.assertNotIn(covered.pk, remaining)
+
+    def test_older_manifest_does_not_undo_a_refresh(self):
+        self.apply('--refresh')
+        self.assertEqual(self.apply('--refresh')['status'], 'already_applied')
+        self.manifest_path.write_bytes(self.first_payload)
+        self.digest = self.first_digest
+        self.assertEqual(self.apply()['status'], 'superseded')
+        self.assertEqual(self.apply('--refresh')['status'], 'superseded')
+        self.assertEqual(Member.objects.count(), 2)
+
+    def test_dry_run_changes_nothing(self):
+        report = self.apply('--refresh', '--dry-run')
+        self.assertEqual(report['status'], 'dry_run')
+        self.assertEqual(report['database_reconciliation']['discrepancies'], {})
+        self.assertEqual(ImportBatch.objects.get().manifest_sha256, self.first_digest)
+        self.assertEqual(Member.objects.get().get_full_name(), 'Example')
+
+    def test_refresh_must_be_requested(self):
+        with self.assertRaisesMessage(CommandError, 'already contains business records'):
+            self.apply()
+
+    def test_refresh_refuses_to_lose_app_records(self):
+        OtherCharge.objects.create(
+            charge_type='bank_charge', amount=5, direction='debit', charge_date=date(2026, 12, 1),
+            fund_account=FundAccount.objects.get(code='CAPITAL'), description='Entered in the app',
+        )
+        with self.assertRaisesMessage(CommandError, 'records entered in the app'):
+            self.apply('--refresh')
+        self.assertEqual(json.loads(self.report_path.read_text())['app_records'], {'other charges': 1})
+        self.assertEqual(HistoricalContributionEntry.objects.count(), 1)
+
+    def test_refresh_refuses_a_member_number_that_moved(self):
+        Member.objects.filter(pk=self.member.pk).update(first_name='Somebody')
+        with self.assertRaisesMessage(CommandError, 'Members do not match'):
+            self.apply('--refresh')
 
 
 WORKBOOK = Path(__file__).resolve().parents[2] / 'Situation les Amis Sept 2023 Version (1).xlsx'

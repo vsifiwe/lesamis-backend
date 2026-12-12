@@ -17,15 +17,36 @@ from .models import (
     Member,
     MemberShareAccount,
     OtherCharge,
+    ShareWithdrawal,
     SocialActivityRecord,
     SourceReference,
     SystemConfig,
 )
+from .workbook_manifest import member_names
 
 
 def _add_month(value):
     year, month = (value.year + 1, 1) if value.month == 12 else (value.year, value.month + 1)
     return datetime.date(year, month, min(value.day, calendar.monthrange(year, month)[1]))
+
+
+def _save_member(row):
+    """Create the member, or update the one a previous import created, keeping its ID and linked user."""
+    details = {'first_name': row['first_name'], 'last_name': row['last_name'], 'status': row['status']}
+    member, created = Member.objects.get_or_create(
+        member_number=row['member_number'], defaults={**details, 'join_date': row['join_date']},
+    )
+    if not created:
+        for field, value in details.items():
+            setattr(member, field, value)
+        member.save(update_fields=[*details, 'updated_at'])
+    account, created = MemberShareAccount.objects.get_or_create(
+        member=member, defaults={'share_count': row['share_count'], 'share_unit_value': 10000},
+    )
+    if not created and account.share_count != row['share_count']:
+        account.share_count = row['share_count']
+        account.save()
+    return member
 
 
 def write_workbook(data, batch):
@@ -64,18 +85,10 @@ def write_workbook(data, batch):
     members = {}
     members_by_number = {}
     for row in data['members']:
-        member = Member.objects.create(
-            member_number=row['member_number'],
-            first_name=row['first_name'],
-            last_name=row['last_name'],
-            status='active',
-            join_date=row['join_date'],
-        )
-        MemberShareAccount.objects.create(member=member, share_count=row['share_count'], share_unit_value=10000)
+        member = _save_member(row)
         members_by_number[row['member_number']] = member
-        members[row['first_name']] = member
-        for alias in row['aliases']:
-            members[alias] = member
+        for name in member_names(row):
+            members[name] = member
         source(member, 'member', row['source'], f"Source name: {row['source_name']}; aliases: {', '.join(row['aliases']) or 'none'}.")
 
     fund_map = {'capital': ('CAPITAL', 'contribution_capital'), 'social': ('SOCIAL', 'contribution_social'), 'social_plus': ('SOCIAL_PLUS', 'contribution_social_plus')}
@@ -86,11 +99,13 @@ def write_workbook(data, batch):
         entry = HistoricalContributionEntry(
             import_batch=batch, member=member, year=row['year'], month=row['month'],
             fund_type=row['fund'], amount=row['amount'],
+            entry_kind=row['kind'], paid_date=row['paid_date'],
         )
         fund_code, entry_type = fund_map[row['fund']]
         contribution_ledgers.append(LedgerEntry(
             fund_account=funds[fund_code], member=member,
-            entry_date=datetime.date(row['year'], row['month'], 1), date_precision='month',
+            entry_date=row['paid_date'] or datetime.date(row['year'], row['month'], 1),
+            date_precision='exact' if row['paid_date'] else 'month',
             entry_type=entry_type, amount=row['amount'], direction='credit',
             reference_id=entry.id, reference_type='historical_contribution_entry',
             notes=f'Imported monthly workbook contribution from {data["source_name"]}.',
@@ -163,6 +178,17 @@ def write_workbook(data, batch):
                 fund_account=funds['CAPITAL'], member=member, entry_date=None, date_precision='unknown',
                 entry_type='loan_repayment', amount=paid, direction='credit',
                 reference_id=repayment.id, reference_type='loan_repayment', notes='Imported undated active-loan repayment aggregate.',
+            ))
+        for repayment_row in row['repayments']:
+            repayment = LoanRepayment.objects.create(
+                loan=loan, amount_paid=repayment_row['amount'], paid_date=repayment_row['date'],
+                payment_method='bank', notes='Imported from the workbook repayment register.', recorded_by=None,
+            )
+            source(repayment, 'loan_repayment', repayment_row['source'])
+            loan_ledgers.append(LedgerEntry(
+                fund_account=funds['CAPITAL'], member=member, entry_date=repayment_row['date'], date_precision='exact',
+                entry_type='loan_repayment', amount=repayment_row['amount'], direction='credit',
+                reference_id=repayment.id, reference_type='loan_repayment', notes='Imported loan repayment.',
             ))
 
     for row in data['loans']['historical']:
@@ -254,7 +280,7 @@ def write_workbook(data, batch):
         )
         source(investment, 'investment', row['source'])
         investment_ledgers.append(LedgerEntry(
-            fund_account=funds['CAPITAL'], member=None, entry_date=row['date'], date_precision='month',
+            fund_account=funds['CAPITAL'], member=None, entry_date=row['date'], date_precision=row['date_precision'],
             entry_type='investment_purchase', amount=row['amount'], direction='debit',
             reference_id=investment.id, reference_type='investment', notes='Imported workbook investment.',
         ))
@@ -271,6 +297,27 @@ def write_workbook(data, batch):
                 reference_id=profit.id, reference_type='investment_profit_entry', notes='Imported net coupon income.',
             ))
     LedgerEntry.objects.bulk_create(investment_ledgers)
+
+    withdrawal_ledgers = []
+    for row in data['withdrawals']:
+        precision = 'exact' if row['date'] else 'unknown'
+        withdrawal = ShareWithdrawal.objects.create(
+            member=members_by_number[row['member_number']], withdrawal_type=row['type'],
+            share_amount=row['share_amount'], interest_amount=row['interest_amount'],
+            withdrawal_date=row['date'], date_precision=precision, notes=row['notes'], import_batch=batch,
+        )
+        source(withdrawal, 'share_withdrawal', row['source'])
+        withdrawal_ledgers.append(LedgerEntry(
+            fund_account=funds['CAPITAL'], member=withdrawal.member, entry_date=row['date'], date_precision=precision,
+            entry_type='member_exit' if row['type'] == 'exit' else 'share_conversion',
+            amount=withdrawal.total_amount, direction='debit',
+            reference_id=withdrawal.id, reference_type='share_withdrawal',
+            notes=(
+                'Shares and interest paid to a member who left.' if row['type'] == 'exit'
+                else 'Shares used to settle a loan; the matching credit is in the loan repayments.'
+            ),
+        ))
+    LedgerEntry.objects.bulk_create(withdrawal_ledgers)
 
     reconciliation = data['reconciliation']
     snapshot = BankReconciliationSnapshot.objects.create(
