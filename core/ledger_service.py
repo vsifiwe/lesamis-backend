@@ -11,6 +11,7 @@ from decimal import Decimal
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q, Sum
+from django.utils import timezone
 
 from .models import FundAccount, LedgerEntry, LoanRepaymentSchedule, Penalty
 
@@ -66,6 +67,22 @@ def create_repayment_schedule(loan):
         month = month_index % 12 + 1
         due_date = datetime.date(year, month, min(due_date.day, calendar.monthrange(year, month)[1]))
     LoanRepaymentSchedule.objects.bulk_create(schedules)
+
+
+def settle_repayment_schedule(loan, amount_paid):
+    """Mark installments paid, oldest first, as far as the total paid to date covers them in full."""
+    settled = []
+    covered = Decimal('0')
+    for installment in loan.repayment_schedule.exclude(
+        status=LoanRepaymentSchedule.Status.WAIVED,
+    ).order_by('installment_number'):
+        covered += installment.amount_due
+        if covered > amount_paid:
+            break
+        settled.append(installment.pk)
+    LoanRepaymentSchedule.objects.filter(
+        pk__in=settled, status=LoanRepaymentSchedule.Status.PENDING,
+    ).update(status=LoanRepaymentSchedule.Status.PAID, updated_at=timezone.now())
 
 
 # ---------------------------------------------------------------------------

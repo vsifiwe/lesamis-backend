@@ -8,7 +8,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 
-from .models import ContributionCycle, ContributionReceipt, ContributionReceiptItem, Investment, InvestmentProfitEntry, Loan, LoanProduct, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberNationalID, MemberShareAccount, OtherCharge, Penalty, SocialActivityRecord, SystemConfig, User
+from .models import ContributionCycle, ContributionReceipt, ContributionReceiptItem, Investment, InvestmentProfitEntry, Loan, LoanProduct, LoanRepayment, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberNationalID, MemberShareAccount, OtherCharge, Penalty, SocialActivityRecord, SystemConfig, User
 from .models.member import NID_DUPLICATE_MESSAGE, NID_UNIQUE_CONSTRAINT, validate_nid
 
 
@@ -643,12 +643,50 @@ class LoanRepaymentScheduleSerializer(serializers.ModelSerializer):
         fields = ['id', 'installment_number', 'due_date', 'amount_due', 'status']
 
 
+class LoanRepaymentSerializer(serializers.ModelSerializer):
+    recorded_by_email = serializers.EmailField(source='recorded_by.email', read_only=True, default=None)
+
+    class Meta:
+        model = LoanRepayment
+        fields = [
+            'id', 'amount_paid', 'paid_date', 'date_precision', 'payment_method',
+            'notes', 'recorded_by_email', 'created_at',
+        ]
+
+
+class CreateLoanRepaymentSerializer(serializers.ModelSerializer):
+    """Expects `loan` in the context, annotated by `LoanQuerySet.with_balances()`."""
+    amount_paid = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal('0.01'))
+    paid_date   = serializers.DateField()
+
+    class Meta:
+        model = LoanRepayment
+        fields = ['amount_paid', 'paid_date', 'payment_method', 'notes']
+
+    def validate_paid_date(self, value):
+        issued_date = self.context['loan'].issued_date
+        if issued_date and value < issued_date:
+            raise serializers.ValidationError(f'Repayment date cannot be before the loan was issued ({issued_date}).')
+        return value
+
+    def validate_amount_paid(self, value):
+        outstanding = self.context['loan'].outstanding_amount
+        if value > outstanding:
+            raise serializers.ValidationError(
+                f'Amount exceeds the outstanding balance. Outstanding: {outstanding}, received: {value}.'
+            )
+        return value
+
+
 class LoanSerializer(serializers.ModelSerializer):
     member_name        = serializers.SerializerMethodField()
     member_number      = serializers.CharField(source='member.member_number', read_only=True)
     loan_product_name  = serializers.CharField(source='loan_product.name', read_only=True)
     created_by_email   = serializers.EmailField(source='created_by.email', read_only=True)
+    total_paid         = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
+    outstanding_amount = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
     repayment_schedule = LoanRepaymentScheduleSerializer(many=True, read_only=True)
+    repayments         = LoanRepaymentSerializer(many=True, read_only=True)
 
     class Meta:
         model  = Loan
@@ -660,7 +698,8 @@ class LoanSerializer(serializers.ModelSerializer):
             'monthly_installment_amount', 'issued_date', 'first_due_date',
             'is_opening_balance', 'opening_principal_amount', 'opening_interest_amount',
             'opening_paid_amount', 'source_outstanding_amount',
-            'repayment_schedule',
+            'total_paid', 'outstanding_amount',
+            'repayment_schedule', 'repayments',
             'status', 'notes', 'created_by', 'created_by_email',
             'created_at', 'updated_at',
         ]
@@ -870,13 +909,8 @@ class MemberPenaltySerializer(serializers.ModelSerializer):
 class MemberLoanSerializer(serializers.ModelSerializer):
     loan_product_name  = serializers.CharField(source='loan_product.name', read_only=True)
     total_paid         = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
-    outstanding_amount = serializers.SerializerMethodField()
+    outstanding_amount = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
     repayment_schedule = LoanRepaymentScheduleSerializer(many=True, read_only=True)
-
-    def get_outstanding_amount(self, obj):
-        if obj.source_outstanding_amount is not None:
-            return obj.source_outstanding_amount
-        return max(Decimal('0.00'), obj.total_repayment_amount - obj.total_paid).quantize(Decimal('0.01'))
 
     class Meta:
         model  = Loan

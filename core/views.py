@@ -24,6 +24,7 @@ from .serializers import (
     CreateContributionReceiptSerializer,
     CreateInvestmentSerializer,
     CreateInvestmentProfitEntrySerializer,
+    CreateLoanRepaymentSerializer,
     CreateLoanSerializer,
     CreateMemberSerializer,
     CreateOtherChargeSerializer,
@@ -384,9 +385,9 @@ class LoanListCreateView(APIView):
     def get(self, request):
         loans = (
             Loan.objects
+            .with_balances()
             .select_related('member', 'loan_product', 'created_by')
-            .prefetch_related('repayment_schedule')
-            .all()
+            .prefetch_related('repayment_schedule', 'repayments__recorded_by')
         )
         return Response(LoanSerializer(loans, many=True).data)
 
@@ -417,10 +418,57 @@ class LoanListCreateView(APIView):
             raise DRFValidationError(detail=exc.message)
         return Response(
             LoanSerializer(
-                Loan.objects.select_related('member', 'loan_product', 'created_by').get(pk=loan.pk)
+                Loan.objects.with_balances().select_related('member', 'loan_product', 'created_by').get(pk=loan.pk)
             ).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class LoanRepaymentCreateView(APIView):
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        request_body=CreateLoanRepaymentSerializer,
+        responses={201: LoanSerializer},
+        operation_summary='Record a loan repayment',
+        operation_description=(
+            'Records money received against an active loan and credits it to CAPITAL. '
+            'Installments are marked paid oldest first, and the loan closes once nothing is outstanding. '
+            'Amounts above the outstanding balance are rejected. Returns the updated loan.'
+        ),
+    )
+    @transaction.atomic
+    def post(self, request, pk):
+        from .ledger_service import record_loan_repayment, settle_repayment_schedule
+
+        # Lock first, so concurrent repayments are checked against an up-to-date balance.
+        get_object_or_404(Loan.objects.select_for_update(), pk=pk)
+        loan = Loan.objects.with_balances().get(pk=pk)
+        if loan.status != Loan.Status.ACTIVE:
+            return Response(
+                {'detail': f'Repayments can only be recorded on active loans. This loan is {loan.status}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = CreateLoanRepaymentSerializer(data=request.data, context={'loan': loan})
+        serializer.is_valid(raise_exception=True)
+        repayment = serializer.save(loan=loan, recorded_by=request.user)
+        record_loan_repayment(repayment, request.user)
+
+        outstanding = loan.outstanding_amount - repayment.amount_paid
+        settle_repayment_schedule(loan, loan.total_repayment_amount - outstanding)
+        if outstanding == 0:
+            loan.status = Loan.Status.CLOSED
+            loan.save(update_fields=['status', 'updated_at'])
+
+        updated = (
+            Loan.objects
+            .with_balances()
+            .select_related('member', 'loan_product', 'created_by')
+            .prefetch_related('repayment_schedule', 'repayments__recorded_by')
+            .get(pk=pk)
+        )
+        return Response(LoanSerializer(updated).data, status=status.HTTP_201_CREATED)
 
 
 class PenaltyListView(APIView):
@@ -510,12 +558,15 @@ class DashboardSummaryView(APIView):
                 Decimal('0.00'),
                 output_field=DecimalField(max_digits=14, decimal_places=2),
             ),
-            total_loan_interest_paid=Coalesce(
-                Sum('repayments__amount_paid'),
+        )
+        # Summed separately: joining repayments would count a loan once per repayment.
+        total_repaid = LoanRepayment.objects.aggregate(
+            total=Coalesce(
+                Sum('amount_paid'),
                 Decimal('0.00'),
                 output_field=DecimalField(max_digits=14, decimal_places=2),
             ),
-        )
+        )['total']
 
         ledger_totals = LedgerEntry.objects.aggregate(
             total_credit=Coalesce(
@@ -612,8 +663,9 @@ class DashboardSummaryView(APIView):
         )
         loan_receivables = (
             Loan.objects.filter(status=Loan.Status.ACTIVE)
+            .with_balances()
             .aggregate(total=Coalesce(
-                Sum('source_outstanding_amount'),
+                Sum('outstanding_amount'),
                 Decimal('0.00'),
                 output_field=DecimalField(max_digits=14, decimal_places=2),
             ))['total']
@@ -629,7 +681,7 @@ class DashboardSummaryView(APIView):
         data = {
             'total_loans_disbursed': loan_totals['total_loans_disbursed'],
             'expected_interest': loan_totals['expected_interest'],
-            'total_loan_interest_paid': loan_totals['total_loan_interest_paid'],
+            'total_loan_interest_paid': total_repaid,
             'fund_summary': {
                 'total_credit': ledger_totals['total_credit'],
                 'total_debit': ledger_totals['total_debit'],
@@ -817,15 +869,9 @@ class MemberLoansView(APIView):
         loans = (
             Loan.objects
             .filter(member=member)
+            .with_balances()
             .select_related('loan_product')
             .prefetch_related('repayment_schedule')
-            .annotate(
-                total_paid=Coalesce(
-                    Sum('repayments__amount_paid'),
-                    Decimal('0.00'),
-                    output_field=DecimalField(max_digits=14, decimal_places=2),
-                )
-            )
             .order_by('-issued_date', '-created_at')
         )
 
