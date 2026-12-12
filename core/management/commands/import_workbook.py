@@ -17,12 +17,14 @@ from core.workbook_manifest import (
 
 
 class Command(BaseCommand):
-    help = 'Preview a tracker manifest or apply it to a fresh PostgreSQL database.'
+    help = 'Preview a tracker manifest, apply it to a fresh PostgreSQL database, or refresh an earlier import.'
 
     def add_arguments(self, parser):
         parser.add_argument('manifest', type=Path)
         parser.add_argument('--report', required=True, type=Path)
         parser.add_argument('--apply', action='store_true')
+        parser.add_argument('--refresh', action='store_true', help='Replace what an earlier import wrote.')
+        parser.add_argument('--dry-run', action='store_true', help='Do everything in the database, then roll back.')
         parser.add_argument('--expect-sha256')
         parser.add_argument('--operator')
 
@@ -32,6 +34,8 @@ class Command(BaseCommand):
         if manifest.resolve() == report_path.resolve():
             raise CommandError('The report path must differ from the manifest path.')
 
+        if (options['refresh'] or options['dry_run']) and not options['apply']:
+            raise CommandError('--refresh and --dry-run only work with --apply.')
         operator = (options['operator'] or '').strip()
         if options['apply'] and (not options['expect_sha256'] or not 1 <= len(operator) <= 255):
             raise CommandError('Applying requires --expect-sha256 and a nonempty --operator (at most 255 characters).')
@@ -65,6 +69,7 @@ class Command(BaseCommand):
                 ),
                 latest_contribution_month=date(*latest, 1).isoformat()[:7],
                 expected_counts=expected_counts(data),
+                warnings=data['warnings'],
                 reconciliation=financial_report(data, manifest_totals(data)),
             )
             if report['reconciliation']['discrepancies']:
@@ -72,7 +77,9 @@ class Command(BaseCommand):
 
             if options['apply']:
                 report['database'] = connection.settings_dict['NAME']
-                report = apply_workbook(data, digest, operator, report)
+                report = apply_workbook(
+                    data, digest, operator, report, refresh=options['refresh'], dry_run=options['dry_run'],
+                )
         except WorkbookImportError as exc:
             report.update(exc.report, status='rejected', error=str(exc))
             self.write_report(report_path, report)
@@ -84,6 +91,8 @@ class Command(BaseCommand):
             raise CommandError(message) from exc
 
         self.write_report(report_path, report)
+        for warning in report.get('warnings', []):
+            self.stdout.write(self.style.WARNING(f'Check: {warning}'))
         self.stdout.write(self.style.SUCCESS(f'{report["status"]}: {digest}\nAudit report: {report_path}'))
 
     def write_report(self, path, report):

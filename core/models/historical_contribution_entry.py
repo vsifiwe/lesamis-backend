@@ -9,6 +9,10 @@ class HistoricalContributionEntry(models.Model):
         SOCIAL = 'social', 'Social'
         SOCIAL_PLUS = 'social_plus', 'Social Plus'
 
+    class EntryKind(models.TextChoices):
+        MONTHLY = 'monthly', 'Monthly contribution'
+        ADDITIONAL_SHARE = 'additional_share', 'Additional share'
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     import_batch = models.ForeignKey('ImportBatch', on_delete=models.CASCADE, related_name='historical_contributions')
     member = models.ForeignKey('Member', on_delete=models.PROTECT, related_name='historical_contributions')
@@ -16,6 +20,8 @@ class HistoricalContributionEntry(models.Model):
     month = models.PositiveSmallIntegerField()
     fund_type = models.CharField(max_length=20, choices=FundType.choices)
     amount = models.DecimalField(max_digits=14, decimal_places=2)
+    entry_kind = models.CharField(max_length=20, choices=EntryKind.choices, default=EntryKind.MONTHLY)
+    paid_date = models.DateField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -241,7 +241,7 @@ class MemberDashboardEndpointTests(APITestCase):
         self.assertEqual(len(response.data), 1)
         self.assertEqual(response.data[0]['principal_amount'], '100000.00')
         self.assertEqual(response.data[0]['total_paid'], '25000.00')
-        self.assertEqual(response.data[0]['outstanding_amount'], Decimal('85000.00'))
+        self.assertEqual(response.data[0]['outstanding_amount'], '85000.00')
 
     def test_member_penalties_are_self_scoped(self):
         self.authenticate_as(self.user)

@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.utils.translation import gettext_lazy as _
 
-from .models import BankReconciliationSnapshot, ContributionCycle, ContributionReceipt, ContributionReceiptItem, FundAccount, HistoricalContributionEntry, ImportBatch, IncomeEntry, Investment, InvestmentProfitEntry, LedgerEntry, Loan, LoanProduct, LoanRepayment, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberNationalID, MemberShareAccount, OtherCharge, Penalty, SocialActivityRecord, SourceReference, SystemConfig, User
+from .models import BankReconciliationSnapshot, ContributionCycle, ContributionReceipt, ContributionReceiptItem, FundAccount, HistoricalContributionEntry, ImportBatch, IncomeEntry, Investment, InvestmentProfitEntry, LedgerEntry, Loan, LoanProduct, LoanRepayment, LoanRepaymentSchedule, Member, MemberContributionObligation, MemberNationalID, MemberShareAccount, OtherCharge, Penalty, ShareWithdrawal, SocialActivityRecord, SourceReference, SystemConfig, User
 
 
 class ReadOnlyImportAdmin(admin.ModelAdmin):
@@ -34,6 +34,20 @@ class HistoricalContributionEntryAdmin(admin.ModelAdmin):
     list_display = ('member', 'year', 'month', 'fund_type', 'amount')
     list_filter = ('year', 'month', 'fund_type')
     search_fields = ('member__member_number', 'member__first_name')
+
+
+@admin.register(ShareWithdrawal)
+class ShareWithdrawalAdmin(admin.ModelAdmin):
+    list_display = ('member', 'withdrawal_type', 'share_amount', 'interest_amount', 'withdrawal_date')
+    list_filter = ('withdrawal_type',)
+    # The ledger entry mirrors the amount, so corrections go through the import.
+    readonly_fields = ('member', 'withdrawal_type', 'share_amount', 'interest_amount', 'import_batch', 'recorded_by')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(IncomeEntry)

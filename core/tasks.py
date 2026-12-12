@@ -36,7 +36,10 @@ def _next_month(year, month):
 
 def first_live_contribution_month(year, month):
     imported_month = (
-        HistoricalContributionEntry.objects.order_by('-year', '-month')
+        # Buying extra shares does not mean the month's regular contributions were imported.
+        HistoricalContributionEntry.objects
+        .filter(entry_kind=HistoricalContributionEntry.EntryKind.MONTHLY)
+        .order_by('-year', '-month')
         .values_list('year', 'month').first()
     )
     return max((year, month), _next_month(*imported_month)) if imported_month else (year, month)
